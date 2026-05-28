@@ -1,9 +1,11 @@
 import { useState, useRef } from 'react'
 import './App.css'
+import Monitor from './Monitor'
 
-const API_BASE = ''  // uses Vite proxy: /pdf -> localhost:8001
+const API_BASE = import.meta.env.VITE_API_URL || ''
 
 function App() {
+  const [mode, setMode] = useState('upload')  // 'upload' | 'monitor'
   const [result, setResult] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
@@ -13,6 +15,46 @@ function App() {
   const [selectedCertType, setSelectedCertType] = useState('')
   const [selectedFunding, setSelectedFunding] = useState('')
   const fileRef = useRef()
+
+  // Top-level mode switcher
+  const ModeToggle = () => (
+    <div style={{ display: 'flex', gap: 4, background: 'var(--surface2)', borderRadius: 6, padding: 3 }}>
+      <button
+        onClick={() => setMode('upload')}
+        style={{
+          padding: '5px 14px', border: 'none', borderRadius: 4, cursor: 'pointer',
+          background: mode === 'upload' ? 'var(--accent)' : 'transparent',
+          color: mode === 'upload' ? '#fff' : 'var(--text-muted)',
+          fontFamily: 'inherit', fontSize: 12, fontWeight: 600,
+        }}
+      >
+        Upload PDF
+      </button>
+      <button
+        onClick={() => setMode('monitor')}
+        style={{
+          padding: '5px 14px', border: 'none', borderRadius: 4, cursor: 'pointer',
+          background: mode === 'monitor' ? 'var(--accent)' : 'transparent',
+          color: mode === 'monitor' ? '#fff' : 'var(--text-muted)',
+          fontFamily: 'inherit', fontSize: 12, fontWeight: 600,
+        }}
+      >
+        Monitor Cases
+      </button>
+    </div>
+  )
+
+  if (mode === 'monitor') {
+    return (
+      <div>
+        <header className="app-header">
+          <h1>IDP Pipeline Dashboard</h1>
+          <ModeToggle />
+        </header>
+        <Monitor apiBase={API_BASE} />
+      </div>
+    )
+  }
 
   const loadLocalJson = async () => {
     setError(null)
@@ -95,7 +137,7 @@ function App() {
       <div>
         <header className="app-header">
           <h1>IDP Pipeline Dashboard</h1>
-          <span>HUD/Affordable Housing Document Processing</span>
+          <ModeToggle />
         </header>
 
         {loading && (
@@ -207,6 +249,7 @@ function App() {
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           {certType && <CertTypeBadge type={certType} />}
           <button className="upload-btn" onClick={reset}>New Upload</button>
+          <ModeToggle />
         </div>
       </header>
 
