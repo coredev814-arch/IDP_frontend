@@ -487,6 +487,9 @@ function IdpExtractionPanel({ extraction, state }) {
   // Computed annual figures the comparator uses — joined into the income
   // table by member+source so each row's ANNUAL lines up with MuleSoft's amount.
   const calcIndex = buildCalcIndex(extraction.income_calculations)
+  // Fallback join by source alone — recovers rows whose memberName is blank
+  // while the calc row carries it (a common cause of "unmatched" VOI rows).
+  const calcSourceIndex = buildCalcSourceIndex(extraction.income_calculations)
   // Collapse the per-pay-period paystub records into one row per income source.
   const psGroups = groupPaystubs(ps)
 
@@ -548,9 +551,13 @@ function IdpExtractionPanel({ extraction, state }) {
                     <td>{v.frequencyOfPay || '-'}</td>
                     <td>{money(v.rateOfPay)}</td>
                     <AnnualCell
-                      calcs={calcIndex.get(calcKey(v.memberName, v.sourceName))}
+                      calcs={matchCalcs(calcIndex, calcSourceIndex, v.memberName, v.sourceName)}
                       amount={v.rateOfPay}
                       frequency={v.frequencyOfPay}
+                      hours={v.hoursPerPayPeriod}
+                      ytd={v.ytdAmount}
+                      ytdStart={v.ytdStartDate}
+                      ytdEnd={v.ytdEndDate}
                     />
                     <td>{money(v.ytdAmount)}</td>
                   </tr>
@@ -573,7 +580,7 @@ function IdpExtractionPanel({ extraction, state }) {
                       <td>{g.payInterval || '-'}</td>
                       <td title={amtTitle} style={count > 1 ? { cursor: 'help' } : undefined}>{money(g.grossPay)}</td>
                       <AnnualCell
-                        calcs={calcIndex.get(calcKey(g.memberName, g.sourceName))}
+                        calcs={matchCalcs(calcIndex, calcSourceIndex, g.memberName, g.sourceName)}
                         amount={g.grossPay}
                         frequency={g.payInterval}
                       />
@@ -712,6 +719,28 @@ function buildCalcIndex(calcs) {
   return idx
 }
 
+/* Secondary index by source name alone. Within a single case a source maps to
+ * one member, so this safely recovers a match when the (member, source) key
+ * misses — e.g. a VOI row with a blank memberName. */
+function buildCalcSourceIndex(calcs) {
+  const idx = new Map()
+  for (const c of calcs || []) {
+    const key = (c.sourceName || '').trim().toLowerCase()
+    if (!key) continue
+    if (!idx.has(key)) idx.set(key, [])
+    idx.get(key).push(c)
+  }
+  return idx
+}
+
+/* Join an income row to its calculation rows: prefer the exact (member, source)
+ * match, fall back to source-only. Returns null when nothing matches. */
+function matchCalcs(byKey, bySource, member, source) {
+  const hit = byKey.get(calcKey(member, source))
+  if (hit && hit.length) return hit
+  return bySource.get((source || '').trim().toLowerCase()) || null
+}
+
 /* Collapse paystubs into one row per source+member+interval. The backend emits
  * a separate stub record for each pay period; the comparison table only needs a
  * single summary row per income source. Keeps every stub under `_stubs` so the
@@ -746,56 +775,109 @@ const FREQ_MULTIPLIER = {
   yearly: 1,
 }
 
-/* Derive annual income from an amount and its pay frequency. Returns null when
- * the amount isn't numeric or the frequency isn't a fixed multiplier. */
-function annualize(amount, frequency) {
-  const n = typeof amount === 'number'
-    ? amount
-    : parseFloat(String(amount ?? '').replace(/[,$]/g, ''))
-  if (isNaN(n)) return null
+function num(v) {
+  if (v == null || v === '') return null
+  const n = typeof v === 'number' ? v : parseFloat(String(v).replace(/[,$]/g, ''))
+  return isNaN(n) ? null : n
+}
+
+function daysBetween(start, end) {
+  if (!start || !end) return null
+  const a = Date.parse(start)
+  const b = Date.parse(end)
+  if (isNaN(a) || isNaN(b) || b <= a) return null
+  return Math.round((b - a) / 86400000)
+}
+
+/* Pick the method to headline. The comparator treats paystub-based as primary
+ * when present, then VOI/award-letter, then YTD; an explicit primary flag from
+ * the backend wins outright. */
+const METHOD_PRIORITY = ['paystub-based', 'voi-based', 'award-letter', 'ytd-based']
+function pickPrimaryCalc(calcs) {
+  const flagged = calcs.find(c => c.is_primary || c.primary)
+  if (flagged) return flagged
+  for (const m of METHOD_PRIORITY) {
+    const hit = calcs.find(c => (c.method || '').toLowerCase() === m)
+    if (hit) return hit
+  }
+  return calcs[0]
+}
+
+/* Local annual estimate — used ONLY when the backend has no computed figure.
+ * Rules from reviewer feedback:
+ *   - When hoursPerPayPeriod is present, rateOfPay is HOURLY:
+ *     rate × hours × periods/year (never rate × periods alone).
+ *   - Prefer a YTD projection (ytd / days-elapsed × 365) when dates exist.
+ *   - An annual below the already-earned YTD is impossible: suppress it and
+ *     fall back to the YTD projection (or show nothing) rather than mislead. */
+function estimateAnnual({ amount, frequency, hours, ytd, ytdStart, ytdEnd }) {
+  const rate = num(amount)
   const freq = String(frequency || '').trim().toLowerCase()
   const mult = FREQ_MULTIPLIER[freq]
-  if (mult == null) return null
-  return { annual: n * mult, mult, freq }
+  const hrs = num(hours)
+  const ytdNum = num(ytd)
+
+  let rateEst = null
+  let rateExplain = ''
+  if (rate != null && mult != null) {
+    if (hrs != null && hrs > 0) {
+      rateEst = rate * hrs * mult
+      rateExplain = `${money(rate)}/hr × ${hrs} hrs × ${mult} (${freq}) = ${money(rateEst)}`
+    } else {
+      rateEst = rate * mult
+      rateExplain = `${money(rate)} × ${mult} (${freq}) = ${money(rateEst)}`
+    }
+  }
+
+  const days = daysBetween(ytdStart, ytdEnd)
+  let ytdProj = null
+  let ytdExplain = ''
+  if (ytdNum != null && days) {
+    ytdProj = (ytdNum / days) * 365
+    ytdExplain = `${money(ytd)} YTD / ${days} days × 365 = ${money(ytdProj)}`
+  }
+
+  // Sanity: an annual estimate can't be below money already earned this year.
+  if (rateEst != null && ytdNum != null && rateEst < ytdNum) {
+    if (ytdProj != null) return { annual: ytdProj, label: 'ytd-proj', explain: ytdExplain }
+    return null // suppress the impossible estimate
+  }
+
+  if (rateEst != null) {
+    return { annual: rateEst, label: hrs != null && hrs > 0 ? 'est (hrly)' : 'est', explain: rateExplain }
+  }
+  if (ytdProj != null) return { annual: ytdProj, label: 'ytd-proj', explain: ytdExplain }
+  return null
 }
 
 /* ANNUAL cell — prefers the backend's computed figures (what the comparator
- * uses), each with its human-readable math (`details`) as a hover tooltip.
- * When no computed figure exists, derives annual = amount × frequency and
- * marks it "est" to distinguish it from the authoritative value. */
-function AnnualCell({ calcs, amount, frequency }) {
+ * uses): shows the primary method once, with every method's math on hover.
+ * Falls back to a schema-aware local estimate only when nothing is joined. */
+function AnnualCell({ calcs, amount, frequency, hours, ytd, ytdStart, ytdEnd }) {
   if (calcs && calcs.length > 0) {
+    const primary = pickPrimaryCalc(calcs)
+    const tip = calcs
+      .map(c => `${c.method || 'method'}: ${money(c.annualIncome)}${c.details ? ` — ${c.details}` : ''}`)
+      .join('\n')
     return (
-      <td>
-        {calcs.map((c, i) => (
-          <div
-            key={i}
-            title={c.details || ''}
-            style={{ whiteSpace: 'nowrap', cursor: c.details ? 'help' : 'default' }}
-          >
-            {c.method && (
-              <span style={{ color: 'var(--text-muted)', fontSize: 10, marginRight: 4 }}>
-                {c.method}
-              </span>
-            )}
-            <span style={{ fontWeight: 600 }}>{money(c.annualIncome)}</span>
-          </div>
-        ))}
+      <td title={tip} style={{ whiteSpace: 'nowrap', cursor: 'help' }}>
+        {primary.method && (
+          <span style={{ color: 'var(--text-muted)', fontSize: 10, marginRight: 4 }}>{primary.method}</span>
+        )}
+        <span style={{ fontWeight: 600 }}>{money(primary.annualIncome)}</span>
+        {calcs.length > 1 && (
+          <span style={{ color: 'var(--text-muted)', fontSize: 10, marginLeft: 4 }}>+{calcs.length - 1}</span>
+        )}
       </td>
     )
   }
 
-  const computed = annualize(amount, frequency)
-  if (computed) {
+  const est = estimateAnnual({ amount, frequency, hours, ytd, ytdStart, ytdEnd })
+  if (est) {
     return (
-      <td>
-        <div
-          title={`${money(amount)} × ${computed.mult} (${computed.freq}) = ${money(computed.annual)}`}
-          style={{ whiteSpace: 'nowrap', cursor: 'help' }}
-        >
-          <span style={{ color: 'var(--text-muted)', fontSize: 10, marginRight: 4 }}>est</span>
-          <span style={{ fontWeight: 600 }}>{money(computed.annual)}</span>
-        </div>
+      <td title={est.explain} style={{ whiteSpace: 'nowrap', cursor: 'help' }}>
+        <span style={{ color: 'var(--text-muted)', fontSize: 10, marginRight: 4 }}>{est.label}</span>
+        <span style={{ fontWeight: 600 }}>{money(est.annual)}</span>
       </td>
     )
   }
