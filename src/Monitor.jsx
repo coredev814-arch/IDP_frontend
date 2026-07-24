@@ -484,6 +484,9 @@ function IdpExtractionPanel({ extraction, state }) {
   const ps = extraction.income?.sourceIncome?.payStub || []
   const vi = extraction.income?.sourceIncome?.verificationIncome || []
   const assets = extraction.assets?.assetInformation || []
+  // Computed annual figures the comparator uses — joined into the income
+  // table by member+source so each row's ANNUAL lines up with MuleSoft's amount.
+  const calcIndex = buildCalcIndex(extraction.income_calculations)
 
   return (
     <div className="panel">
@@ -533,14 +536,16 @@ function IdpExtractionPanel({ extraction, state }) {
         <Section title={`Income (${vi.length + ps.length})`}>
           {vi.length + ps.length === 0 ? <Empty /> : (
             <table className="data-table">
-              <thead><tr><th>Source</th><th>Member</th><th>Type</th><th>Amount</th><th>YTD</th></tr></thead>
+              <thead><tr><th>Source</th><th>Member</th><th>Type</th><th>Freq</th><th>Amount</th><th>Annual</th><th>YTD</th></tr></thead>
               <tbody>
                 {vi.map((v, i) => (
                   <tr key={`v-${i}`}>
                     <td>{v.sourceName || '-'}</td>
                     <td>{v.memberName || '-'}</td>
                     <td>{v.incomeType || 'VOI'}</td>
+                    <td>{v.frequencyOfPay || '-'}</td>
                     <td>{money(v.rateOfPay)}</td>
+                    <AnnualCell calcs={calcIndex.get(calcKey(v.memberName, v.sourceName))} />
                     <td>{money(v.ytdAmount)}</td>
                   </tr>
                 ))}
@@ -549,7 +554,9 @@ function IdpExtractionPanel({ extraction, state }) {
                     <td>{p.sourceName || '-'}</td>
                     <td>{p.memberName || '-'}</td>
                     <td>Paystub</td>
+                    <td>{p.payInterval || '-'}</td>
                     <td>{money(p.grossPay)}</td>
+                    <AnnualCell calcs={calcIndex.get(calcKey(p.memberName, p.sourceName))} />
                     <td>-</td>
                   </tr>
                 ))}
@@ -664,6 +671,51 @@ function KV({ label, value }) {
 
 function Empty() {
   return <div style={{ color: 'var(--text-muted)', padding: 8, fontSize: 12 }}>None</div>
+}
+
+/* Join key for matching income_calculations rows to income table rows.
+ * Normalizes member+source so "Jane Doe " and "jane doe" collide. */
+function calcKey(member, source) {
+  return `${(member || '').trim().toLowerCase()}|${(source || '').trim().toLowerCase()}`
+}
+
+/* Index income_calculations by member+source. Each source can carry several
+ * calculation methods, so values are arrays. */
+function buildCalcIndex(calcs) {
+  const idx = new Map()
+  for (const c of calcs || []) {
+    const key = calcKey(c.memberName, c.sourceName)
+    if (!idx.has(key)) idx.set(key, [])
+    idx.get(key).push(c)
+  }
+  return idx
+}
+
+/* ANNUAL cell — one line per calculation method, each with the human-readable
+ * math (`details`) as a hover tooltip. This is the figure MuleSoft's amount
+ * should match. */
+function AnnualCell({ calcs }) {
+  if (!calcs || calcs.length === 0) {
+    return <td style={{ color: 'var(--text-muted)' }}>-</td>
+  }
+  return (
+    <td>
+      {calcs.map((c, i) => (
+        <div
+          key={i}
+          title={c.details || ''}
+          style={{ whiteSpace: 'nowrap', cursor: c.details ? 'help' : 'default' }}
+        >
+          {c.method && (
+            <span style={{ color: 'var(--text-muted)', fontSize: 10, marginRight: 4 }}>
+              {c.method}
+            </span>
+          )}
+          <span style={{ fontWeight: 600 }}>{money(c.annualIncome)}</span>
+        </div>
+      ))}
+    </td>
+  )
 }
 
 function money(v) {
