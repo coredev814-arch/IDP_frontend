@@ -487,6 +487,8 @@ function IdpExtractionPanel({ extraction, state }) {
   // Computed annual figures the comparator uses — joined into the income
   // table by member+source so each row's ANNUAL lines up with MuleSoft's amount.
   const calcIndex = buildCalcIndex(extraction.income_calculations)
+  // Collapse the per-pay-period paystub records into one row per income source.
+  const psGroups = groupPaystubs(ps)
 
   return (
     <div className="panel">
@@ -533,8 +535,8 @@ function IdpExtractionPanel({ extraction, state }) {
           )}
         </Section>
 
-        <Section title={`Income (${vi.length + ps.length})`}>
-          {vi.length + ps.length === 0 ? <Empty /> : (
+        <Section title={`Income (${vi.length + psGroups.length})`}>
+          {vi.length + psGroups.length === 0 ? <Empty /> : (
             <table className="data-table">
               <thead><tr><th>Source</th><th>Member</th><th>Type</th><th>Freq</th><th>Amount</th><th>Annual</th><th>YTD</th></tr></thead>
               <tbody>
@@ -545,21 +547,40 @@ function IdpExtractionPanel({ extraction, state }) {
                     <td>{v.incomeType || 'VOI'}</td>
                     <td>{v.frequencyOfPay || '-'}</td>
                     <td>{money(v.rateOfPay)}</td>
-                    <AnnualCell calcs={calcIndex.get(calcKey(v.memberName, v.sourceName))} />
+                    <AnnualCell
+                      calcs={calcIndex.get(calcKey(v.memberName, v.sourceName))}
+                      amount={v.rateOfPay}
+                      frequency={v.frequencyOfPay}
+                    />
                     <td>{money(v.ytdAmount)}</td>
                   </tr>
                 ))}
-                {ps.map((p, i) => (
-                  <tr key={`p-${i}`}>
-                    <td>{p.sourceName || '-'}</td>
-                    <td>{p.memberName || '-'}</td>
-                    <td>Paystub</td>
-                    <td>{p.payInterval || '-'}</td>
-                    <td>{money(p.grossPay)}</td>
-                    <AnnualCell calcs={calcIndex.get(calcKey(p.memberName, p.sourceName))} />
-                    <td>-</td>
-                  </tr>
-                ))}
+                {psGroups.map((g, i) => {
+                  const count = g._stubs.length
+                  const amtTitle = count > 1
+                    ? g._stubs.map(s => `${s.payDate || '?'}: ${money(s.grossPay)}`).join('\n')
+                    : ''
+                  return (
+                    <tr key={`p-${i}`}>
+                      <td>{g.sourceName || '-'}</td>
+                      <td>{g.memberName || '-'}</td>
+                      <td>
+                        Paystub
+                        {count > 1 && (
+                          <span style={{ color: 'var(--text-muted)', fontSize: 10, marginLeft: 4 }}>×{count}</span>
+                        )}
+                      </td>
+                      <td>{g.payInterval || '-'}</td>
+                      <td title={amtTitle} style={count > 1 ? { cursor: 'help' } : undefined}>{money(g.grossPay)}</td>
+                      <AnnualCell
+                        calcs={calcIndex.get(calcKey(g.memberName, g.sourceName))}
+                        amount={g.grossPay}
+                        frequency={g.payInterval}
+                      />
+                      <td>-</td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           )}
@@ -691,31 +712,95 @@ function buildCalcIndex(calcs) {
   return idx
 }
 
-/* ANNUAL cell — one line per calculation method, each with the human-readable
- * math (`details`) as a hover tooltip. This is the figure MuleSoft's amount
- * should match. */
-function AnnualCell({ calcs }) {
-  if (!calcs || calcs.length === 0) {
-    return <td style={{ color: 'var(--text-muted)' }}>-</td>
+/* Collapse paystubs into one row per source+member+interval. The backend emits
+ * a separate stub record for each pay period; the comparison table only needs a
+ * single summary row per income source. Keeps every stub under `_stubs` so the
+ * amount cell can show a per-period breakdown on hover. */
+function groupPaystubs(ps) {
+  const groups = new Map()
+  for (const p of ps || []) {
+    const key = `${calcKey(p.memberName, p.sourceName)}|${(p.payInterval || '').trim().toLowerCase()}`
+    if (!groups.has(key)) groups.set(key, { ...p, _stubs: [] })
+    groups.get(key)._stubs.push(p)
   }
-  return (
-    <td>
-      {calcs.map((c, i) => (
+  return [...groups.values()]
+}
+
+/* How many pay periods per year each frequency represents. Hourly/daily are
+ * intentionally absent — they can't be annualized from a rate alone (they need
+ * hours-per-period), so those fall back to the backend calc or "-". */
+const FREQ_MULTIPLIER = {
+  weekly: 52,
+  'bi-weekly': 26,
+  biweekly: 26,
+  'every two weeks': 26,
+  'semi-monthly': 24,
+  semimonthly: 24,
+  'twice a month': 24,
+  monthly: 12,
+  quarterly: 4,
+  'semi-annually': 2,
+  semiannually: 2,
+  annually: 1,
+  annual: 1,
+  yearly: 1,
+}
+
+/* Derive annual income from an amount and its pay frequency. Returns null when
+ * the amount isn't numeric or the frequency isn't a fixed multiplier. */
+function annualize(amount, frequency) {
+  const n = typeof amount === 'number'
+    ? amount
+    : parseFloat(String(amount ?? '').replace(/[,$]/g, ''))
+  if (isNaN(n)) return null
+  const freq = String(frequency || '').trim().toLowerCase()
+  const mult = FREQ_MULTIPLIER[freq]
+  if (mult == null) return null
+  return { annual: n * mult, mult, freq }
+}
+
+/* ANNUAL cell — prefers the backend's computed figures (what the comparator
+ * uses), each with its human-readable math (`details`) as a hover tooltip.
+ * When no computed figure exists, derives annual = amount × frequency and
+ * marks it "est" to distinguish it from the authoritative value. */
+function AnnualCell({ calcs, amount, frequency }) {
+  if (calcs && calcs.length > 0) {
+    return (
+      <td>
+        {calcs.map((c, i) => (
+          <div
+            key={i}
+            title={c.details || ''}
+            style={{ whiteSpace: 'nowrap', cursor: c.details ? 'help' : 'default' }}
+          >
+            {c.method && (
+              <span style={{ color: 'var(--text-muted)', fontSize: 10, marginRight: 4 }}>
+                {c.method}
+              </span>
+            )}
+            <span style={{ fontWeight: 600 }}>{money(c.annualIncome)}</span>
+          </div>
+        ))}
+      </td>
+    )
+  }
+
+  const computed = annualize(amount, frequency)
+  if (computed) {
+    return (
+      <td>
         <div
-          key={i}
-          title={c.details || ''}
-          style={{ whiteSpace: 'nowrap', cursor: c.details ? 'help' : 'default' }}
+          title={`${money(amount)} × ${computed.mult} (${computed.freq}) = ${money(computed.annual)}`}
+          style={{ whiteSpace: 'nowrap', cursor: 'help' }}
         >
-          {c.method && (
-            <span style={{ color: 'var(--text-muted)', fontSize: 10, marginRight: 4 }}>
-              {c.method}
-            </span>
-          )}
-          <span style={{ fontWeight: 600 }}>{money(c.annualIncome)}</span>
+          <span style={{ color: 'var(--text-muted)', fontSize: 10, marginRight: 4 }}>est</span>
+          <span style={{ fontWeight: 600 }}>{money(computed.annual)}</span>
         </div>
-      ))}
-    </td>
-  )
+      </td>
+    )
+  }
+
+  return <td style={{ color: 'var(--text-muted)' }}>-</td>
 }
 
 function money(v) {
